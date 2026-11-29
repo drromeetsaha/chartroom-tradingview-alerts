@@ -12,6 +12,10 @@ from datetime import datetime, timedelta
 
 import pytz
 
+import hide_token
+
+hide_token.install()  # the errors printed below can quote the Telegram address, which holds the token
+
 IST = pytz.timezone('Asia/Kolkata')
 ENABLED = os.environ.get('DAILY_CLEANUP', '1') != '0'  # on unless set to 0
 DELETE_AT = os.environ.get('DELETE_AT', '15:40')

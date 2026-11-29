@@ -1,3 +1,6 @@
+import hide_token
+hide_token.install()  # no output may ever carry the bot token; must come before telebot sets up its logging
+
 import telebot
 from flask import Flask, request
 import html
@@ -171,11 +174,11 @@ def receive_alert(key=None):
 
         except Exception as e:
             print(f"❌ Error posting to Telegram: {e}")
-            return {'status': 'error', 'message': str(e)}, 500
+            return {'status': 'error', 'message': hide_token.mask(e)}, 500
 
     except Exception as e:
         print(f"❌ Webhook error: {e}")
-        return {'status': 'error', 'message': str(e)}, 400
+        return {'status': 'error', 'message': hide_token.mask(e)}, 400
 
 
 # ---- Chartink scan alerts (replaces the IFTTT relay; Doc, 16 Nov 2026) ----
@@ -265,7 +268,7 @@ def receive_chartink(key):
         return {'status': 'success', 'message': 'Alert posted'}, 200
     except Exception as e:
         print(f"❌ Chartink webhook error: {e}")
-        return {'status': 'error', 'message': str(e)}, 500
+        return {'status': 'error', 'message': hide_token.mask(e)}, 500
 
 
 @app.route('/health', methods=['GET'])
