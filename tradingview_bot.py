@@ -3,6 +3,7 @@ hide_token.install()  # no output may ever carry the bot token; must come before
 
 import telebot
 from flask import Flask, request
+import hmac
 import html
 import re
 import os
@@ -39,6 +40,11 @@ def is_v996_nifty(message):
     return bool(V996_NIFTY.match(message.strip()))
 
 
+def same_key(given, secret):
+    """Constant-time comparison; bytes, because compare_digest refuses non-ASCII str."""
+    return hmac.compare_digest(given.encode('utf-8', 'surrogatepass'), secret.encode('utf-8', 'surrogatepass'))
+
+
 def post_to_signals(text_html, text_plain, topic=SIGNALS_TOPIC):
     """Posts to Signals with up to 3 tries; falls back to plain text if Telegram rejects the formatting."""
     last = None
@@ -62,7 +68,7 @@ app = Flask(__name__)
 @app.route('/webhook', methods=['GET', 'POST'])
 @app.route('/webhook/<key>', methods=['GET', 'POST'])
 def receive_alert(key=None):
-    if key is not None and (not WEBHOOK_KEY or key != WEBHOOK_KEY):
+    if key is not None and (not WEBHOOK_KEY or not same_key(key, WEBHOOK_KEY)):
         return {'status': 'error', 'message': 'not found'}, 404
     if key is None and REQUIRE_KEY and request.method == 'POST':
         print("⛔ Post to the open /webhook refused (REQUIRE_KEY is on)")
@@ -229,7 +235,7 @@ def parse_chartink(data):
 
 @app.route('/chartink/<key>', methods=['GET', 'POST'])
 def receive_chartink(key):
-    if not CHARTINK_KEY or key != CHARTINK_KEY:
+    if not CHARTINK_KEY or not same_key(key, CHARTINK_KEY):
         return {'status': 'error', 'message': 'not found'}, 404
     if request.method == 'GET':
         return {'status': 'ok', 'message': 'chartink endpoint is up, send a POST'}, 200
