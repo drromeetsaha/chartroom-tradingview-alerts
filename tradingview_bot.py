@@ -11,6 +11,7 @@ import time
 from datetime import datetime
 import pytz
 import daily_cleanup
+import delivery_state
 
 BOT_TOKEN = os.environ.get('BOT_TOKEN')
 bot = telebot.TeleBot(BOT_TOKEN)
@@ -61,6 +62,23 @@ def post_to_signals(text_html, text_plain, topic=SIGNALS_TOPIC):
                 continue
             time.sleep(2 * (attempt + 1))
     raise last
+
+def tv_event_id(data):
+    """An id the alert itself carries (event_id / alert_id), if any. Without one nothing is deduplicated, as before."""
+    if isinstance(data, dict):
+        for name in ('event_id', 'alert_id'):
+            v = data.get(name)
+            if v not in (None, ''):
+                return str(v)[:100]
+    return None
+
+
+def tv_reserve(event_id, today):
+    """[] when the alert has no id (send as before), [key] when reserved, None when it is a duplicate."""
+    if not event_id:
+        return []
+    return delivery_state.reserve([f"tv|{event_id}|{today}"], today) or None
+
 
 app = Flask(__name__)
 
@@ -117,6 +135,8 @@ def receive_alert(key=None):
             alert_message = "TradingView Alert Triggered (no message body received)"
 
         print(f"✅ Alert message: {alert_message[:100]}")
+        event_id = tv_event_id(data)
+        today = datetime.now(IST).date().isoformat()
 
         # Get current time in IST
         current_time = datetime.now(IST).strftime("%H:%M:%S")
@@ -132,11 +152,17 @@ def receive_alert(key=None):
             formatted_plain = f"{text}\n\nTime: {current_time} IST"
             if dry:
                 return {'status': 'dry', 'topic': 'Nifty & Indices', 'text': formatted_plain}, 200
-            try:
-                sent = post_to_signals(formatted_html, formatted_plain, NIFTY_TOPIC)
-            except Exception as e:
-                print(f"⚠️ Nifty topic post failed ({e}); falling back to Signals so the alert is not lost")
-                sent = post_to_signals(formatted_html, formatted_plain)
+            keys = tv_reserve(event_id, today)
+            if keys is None:
+                return {'status': 'ok', 'message': 'duplicate skipped'}, 200
+
+            def send_v996():
+                try:
+                    return post_to_signals(formatted_html, formatted_plain, NIFTY_TOPIC)
+                except Exception as e:
+                    print(f"⚠️ Nifty topic post failed ({e}); falling back to Signals so the alert is not lost")
+                    return post_to_signals(formatted_html, formatted_plain)
+            sent = delivery_state.deliver(keys, send_v996)
             daily_cleanup.record(sent.message_id, formatted_plain)
             print(f"✅ V996 Nifty alert posted (message_id={sent.message_id}): {text[:50]!r}")
             return {'status': 'success', 'message': 'Alert posted'}, 200
@@ -166,13 +192,19 @@ def receive_alert(key=None):
         # Send to Signals topic
         try:
             is_nifty = alert_message.strip().lower().startswith(NIFTY_PREFIX)
-            try:
-                sent = post_to_signals(formatted_html, formatted_plain, NIFTY_TOPIC if is_nifty else SIGNALS_TOPIC)
-            except Exception as e:
-                if not is_nifty:
-                    raise
-                print(f"⚠️ Nifty topic post failed ({e}); falling back to Signals so the alert is not lost")
-                sent = post_to_signals(formatted_html, formatted_plain)
+            keys = tv_reserve(event_id, today)
+            if keys is None:
+                return {'status': 'ok', 'message': 'duplicate skipped'}, 200
+
+            def send_alert():
+                try:
+                    return post_to_signals(formatted_html, formatted_plain, NIFTY_TOPIC if is_nifty else SIGNALS_TOPIC)
+                except Exception as e:
+                    if not is_nifty:
+                        raise
+                    print(f"⚠️ Nifty topic post failed ({e}); falling back to Signals so the alert is not lost")
+                    return post_to_signals(formatted_html, formatted_plain)
+            sent = delivery_state.deliver(keys, send_alert)
             if is_nifty:
                 daily_cleanup.record(sent.message_id, formatted_plain)
             print(f"✅ Alert posted to {'Nifty & Indices' if is_nifty else 'Signals'} (message_id={sent.message_id}): {alert_message[:50]}...")
@@ -194,8 +226,11 @@ def receive_alert(key=None):
 CHARTINK_KEY = os.environ.get('CHARTINK_KEY', '')
 # Comma-separated scan names (lower case) that post a given stock at most once a day (e.g. noisy daily scans). Empty = off.
 ONCE_PER_DAY = {s.strip().lower() for s in os.environ.get('ONCE_PER_DAY_SCANS', '').split(',') if s.strip()}
-_seen_today = {}  # (scan, stock) -> date
 MAX_PER_POST = max(1, int(os.environ.get('MAX_PER_POST', '12') or 12))  # stocks listed in one Chartink post
+
+
+def chartink_key(scan, day, symbol):
+    return f"chartink|{scan.lower()}|{day}|{symbol}"
 
 
 def clean_scan_name(name):
@@ -243,14 +278,11 @@ def receive_chartink(key):
         data = request.get_json(silent=True) or request.form.to_dict() or {}
         print(f"📥 Chartink: {str(data)[:300]}")
         scan, pairs, when = parse_chartink(data)
-        today = datetime.now(IST).date()
-        if scan.lower() in ONCE_PER_DAY:
-            fresh = []
-            for s, p in pairs:
-                if _seen_today.get((scan.lower(), s)) != today:
-                    _seen_today[(scan.lower(), s)] = today
-                    fresh.append((s, p))
-            pairs = fresh
+        today = datetime.now(IST).date().isoformat()
+        once = scan.lower() in ONCE_PER_DAY
+        if once:
+            # Read only: a stock is reserved later, and only if its row is really in the message sent.
+            pairs = [(s, p) for s, p in pairs if not delivery_state.is_taken(chartink_key(scan, today, s))]
             if not pairs:
                 print(f"↩️ Chartink {scan}: already posted today, skipped")
                 return {'status': 'ok', 'message': 'duplicate skipped'}, 200
@@ -261,15 +293,26 @@ def receive_chartink(key):
         more = max(0, len(pairs) - MAX_PER_POST)
         pairs = pairs[:MAX_PER_POST]  # Doc (19 Nov): very long lists (Daily Hammer: 20+) are cut; "+N more" says so
         if request.args.get('dry') == '1':
-            # Doc (17 Nov): tests must never land in a public topic. ?dry=1 returns what would be posted, posts nothing.
+            # Doc (17 Nov): tests must never land in a public topic. ?dry=1 returns what would be posted, posts nothing
+            # and reserves nothing.
             return {'status': 'dry', 'would_post': f"🔔 {scan} · {when}\n" + "\n".join(f"{s}" + (f" ₹{p}" if p else "") for s, p in pairs)
                     + (f"\n+{more} more" if more else "")}, 200
+        keys = []
+        if once:
+            # Reserve only the rows that go in this message; truncated rows stay free for a later post.
+            got = set(delivery_state.reserve([chartink_key(scan, today, s) for s, _ in pairs], today))
+            pairs = [(s, p) for s, p in pairs if chartink_key(scan, today, s) in got]  # another request won the rest
+            if not pairs:
+                print(f"↩️ Chartink {scan}: already being posted, skipped")
+                return {'status': 'ok', 'message': 'duplicate skipped'}, 200
+            keys = list(got)
         lines_h = [f"{html.escape(s)}" + (f" ₹{html.escape(p)}" if p else "") for s, p in pairs]
         lines_p = [f"{s}" + (f" ₹{p}" if p else "") for s, p in pairs]
         head = f"🔔 {scan} · {when}"
         tail = f"\n+{more} more" if more else ""
-        sent = post_to_signals(f"🔔 <b>{html.escape(scan)}</b> · {html.escape(when)}\n" + "\n".join(lines_h) + tail,
-                               head + "\n" + "\n".join(lines_p) + tail)
+        text_h = f"🔔 <b>{html.escape(scan)}</b> · {html.escape(when)}\n" + "\n".join(lines_h) + tail
+        text_p = head + "\n" + "\n".join(lines_p) + tail
+        sent = delivery_state.deliver(keys, lambda: post_to_signals(text_h, text_p))
         print(f"✅ Chartink posted (message_id={sent.message_id}): {scan}: {len(pairs)} stock(s)")
         return {'status': 'success', 'message': 'Alert posted'}, 200
     except Exception as e:
