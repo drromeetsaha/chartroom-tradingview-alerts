@@ -134,6 +134,7 @@ def receive_alert(key=None):
         if not alert_message:
             alert_message = "TradingView Alert Triggered (no message body received)"
 
+        alert_message = str(alert_message)          # {"message": 24500} must be sent, not crash
         print(f"✅ Alert message: {alert_message[:100]}")
         event_id = tv_event_id(data)
         today = datetime.now(IST).date().isoformat()
@@ -250,10 +251,11 @@ def parse_chartink(data):
     scan = clean_scan_name(scan)
     pairs = []
     if data.get('stocks'):
-        stocks = [s.strip() for s in str(data['stocks']).split(',') if s.strip()]
+        # pair by position first, drop empty names after: "SBIN,,INFY" must not give INFY the price of the empty slot
         prices = [p.strip() for p in str(data.get('trigger_prices', '')).split(',')]
-        for i, s in enumerate(stocks):
-            pairs.append((s, prices[i] if i < len(prices) and prices[i] else None))
+        for i, s in enumerate(str(data['stocks']).split(',')):
+            if s.strip():
+                pairs.append((s.strip(), prices[i] if i < len(prices) and prices[i] else None))
     else:
         for part in str(data.get('value2') or '').split(','):
             part = part.strip()
